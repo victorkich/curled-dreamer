@@ -1,6 +1,7 @@
 import copy
 import torch
 from torch import nn
+from torchvision.transforms import Compose
 
 import networks
 import tools
@@ -35,6 +36,17 @@ class WorldModel(nn.Module):
         shapes = {k: tuple(v.shape) for k, v in obs_space.spaces.items()}
         self.encoder = networks.MultiEncoder(shapes, **config.encoder)
         self.embed_size = self.encoder.outdim
+
+        # ---- CURL -----
+        self.W = nn.Parameter(torch.rand(self.embed_size, self.embed_size))
+        self.encoder_target = networks.MultiEncoder(shapes, **config.encoder)
+        self.encoder_target.load_state_dict(self.encoder.state_dict())
+
+        self.random_crop = Compose([
+            tools.RandomCropResize(shapes),
+        ])
+        # ---------------
+
         self.dynamics = networks.RSSM(
             config.dyn_stoch,
             config.dyn_deter,
@@ -96,14 +108,24 @@ class WorldModel(nn.Module):
             opt=config.opt,
             use_amp=self._use_amp,
         )
-        print(
-            f"Optimizer model_opt has {sum(param.numel() for param in self.parameters())} variables."
-        )
+
+        # ---- CURL -----
+        # self.CURL = CURL(self.encoder, self.encoder_target, self.heads["decoder"], config)
+        # self.cpc_optimizer = torch.optim.Adam(self.CURL.parameters(), lr=config.encoder_lr)
+        self.cross_entropy_loss = nn.CrossEntropyLoss()
+        # ---------------
+
+        print(f"Optimizer model_opt has {sum(param.numel() for param in self.parameters())} variables.")
         # other losses are scaled by 1.0.
         self._scales = dict(
             reward=config.reward_head["loss_scale"],
             cont=config.cont_head["loss_scale"],
         )
+
+    def compute_logits(self, z_anchor, z_pos):
+        Wz = torch.matmul(self.W, z_pos.T)
+        logits = torch.matmul(z_anchor, Wz)
+        return logits - torch.max(logits, 1)[0][:, None]
 
     def _train(self, data):
         # action (batch_size, batch_length, act_dim)
@@ -112,19 +134,39 @@ class WorldModel(nn.Module):
         # discount (batch_size, batch_length)
         data = self.preprocess(data)
 
+        # ---- CURL -----
+        transformed_anchor = torch.stack([self.random_crop(image) for image in data["image"]])
+        transformed_pos = torch.stack([self.random_crop(image) for image in data["image"]])
+        obs_anchor = data.copy()
+        obs_pos = data.copy()
+        obs_anchor["image"] = transformed_anchor
+        obs_pos["image"] = transformed_pos
+        # ---------------
+
         with tools.RequiresGrad(self):
             with torch.cuda.amp.autocast(self._use_amp):
-                embed = self.encoder(data)
-                post, prior = self.dynamics.observe(
-                    embed, data["action"], data["is_first"]
-                )
+                # ---- CURL -----
+                with torch.enable_grad():
+                    embed_anchor = self.encoder(obs_anchor)
+                with torch.no_grad():
+                    embed_pos = self.encoder(obs_pos)
+
+                logits = self.compute_logits(embed_anchor, embed_pos)
+                labels = torch.arange(logits.shape[0]).long()
+                contrastive_loss = self.cross_entropy_loss(logits, labels)
+
+                post, prior = self.dynamics.observe(embed_anchor, data["action"], data["is_first"])
+
+                # --------------
+
                 kl_free = self._config.kl_free
                 dyn_scale = self._config.dyn_scale
                 rep_scale = self._config.rep_scale
                 kl_loss, kl_value, dyn_loss, rep_loss = self.dynamics.kl_loss(
                     post, prior, kl_free, dyn_scale, rep_scale
                 )
-                assert kl_loss.shape == embed.shape[:2], kl_loss.shape
+                assert kl_loss.shape == embed_anchor.shape[:2], kl_loss.shape
+
                 preds = {}
                 for name, head in self.heads.items():
                     grad_head = name in self._config.grad_heads
@@ -138,22 +180,29 @@ class WorldModel(nn.Module):
                 losses = {}
                 for name, pred in preds.items():
                     loss = -pred.log_prob(data[name])
-                    assert loss.shape == embed.shape[:2], (name, loss.shape)
+                    assert loss.shape == embed_anchor.shape[:2], (name, loss.shape)
                     losses[name] = loss
                 scaled = {
                     key: value * self._scales.get(key, 1.0)
                     for key, value in losses.items()
                 }
-                model_loss = sum(scaled.values()) + kl_loss
+                # ---- CURL -----
+                model_loss = sum(scaled.values()) + contrastive_loss + kl_loss
+                # ---------------
             metrics = self._model_opt(torch.mean(model_loss), self.parameters())
 
         metrics.update({f"{name}_loss": to_np(loss) for name, loss in losses.items()})
+        # ---- CURL -----
+        metrics["cl_loss"] = contrastive_loss
+        # ---------------
+
         metrics["kl_free"] = kl_free
         metrics["dyn_scale"] = dyn_scale
         metrics["rep_scale"] = rep_scale
         metrics["dyn_loss"] = to_np(dyn_loss)
         metrics["rep_loss"] = to_np(rep_loss)
         metrics["kl"] = to_np(torch.mean(kl_value))
+
         with torch.cuda.amp.autocast(self._use_amp):
             metrics["prior_ent"] = to_np(
                 torch.mean(self.dynamics.get_dist(prior).entropy())
@@ -162,7 +211,7 @@ class WorldModel(nn.Module):
                 torch.mean(self.dynamics.get_dist(post).entropy())
             )
             context = dict(
-                embed=embed,
+                embed=embed_anchor,
                 feat=self.dynamics.get_feat(post),
                 kl=kl_value,
                 postent=self.dynamics.get_dist(post).entropy(),
@@ -190,12 +239,8 @@ class WorldModel(nn.Module):
         data = self.preprocess(data)
         embed = self.encoder(data)
 
-        states, _ = self.dynamics.observe(
-            embed[:6, :5], data["action"][:6, :5], data["is_first"][:6, :5]
-        )
-        recon = self.heads["decoder"](self.dynamics.get_feat(states))["image"].mode()[
-            :6
-        ]
+        states, _ = self.dynamics.observe(embed[:6, :5], data["action"][:6, :5], data["is_first"][:6, :5])
+        recon = self.heads["decoder"](self.dynamics.get_feat(states))["image"].mode()[:6]
         reward_post = self.heads["reward"](self.dynamics.get_feat(states)).mode()[:6]
         init = {k: v[:, -1] for k, v in states.items()}
         prior = self.dynamics.imagine_with_action(data["action"][:6, 5:], init)
@@ -280,11 +325,7 @@ class ImagBehavior(nn.Module):
             self.register_buffer("ema_vals", torch.zeros((2,)).to(self._config.device))
             self.reward_ema = RewardEMA(device=self._config.device)
 
-    def _train(
-        self,
-        start,
-        objective,
-    ):
+    def _train(self, start, objective):
         self._update_slow_target()
         metrics = {}
 
@@ -297,9 +338,7 @@ class ImagBehavior(nn.Module):
                 actor_ent = self.actor(imag_feat).entropy()
                 state_ent = self._world_model.dynamics.get_dist(imag_state).entropy()
                 # this target is not scaled by ema or sym_log.
-                target, weights, base = self._compute_target(
-                    imag_feat, imag_state, reward
-                )
+                target, weights, base = self._compute_target(imag_feat, imag_state, reward)
                 actor_loss, mets = self._compute_actor_loss(
                     imag_feat,
                     imag_action,

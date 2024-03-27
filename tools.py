@@ -1,23 +1,50 @@
-import datetime
 import collections
 import io
 import os
 import json
 import pathlib
-import re
 import time
-import random
 
 import numpy as np
 
-import torch
 from torch import nn
 from torch.nn import functional as F
 from torch import distributions as torchd
 from torch.utils.tensorboard import SummaryWriter
 
+from torchvision.transforms import Resize
+from torchvision.transforms.functional import crop
+import random
+import torch
 
 to_np = lambda x: x.detach().cpu().numpy()
+
+
+class RandomCropResize(torch.nn.Module):
+    def __init__(self, output_size):
+        super(RandomCropResize, self).__init__()
+        self.output_size = output_size
+
+    def forward(self, img):
+        original_width, original_height = img.size
+
+        crop_width = int(original_width * random.uniform(0.9, 1.0))
+        crop_height = int(original_height * random.uniform(0.9, 1.0))
+
+        if original_width > crop_width:
+            start_x = random.randint(0, original_width - crop_width)
+        else:
+            start_x = 0
+
+        if original_height > crop_height:
+            start_y = random.randint(0, original_height - crop_height)
+        else:
+            start_y = 0
+
+        img_cropped = crop(img, start_y, start_x, crop_height, crop_width)
+        img_resized = Resize(self.output_size)(img_cropped)
+
+        return img_resized
 
 
 def symlog(x):
@@ -658,9 +685,7 @@ class TanhBijector(torchd.Transform):
         return torch.tanh(x)
 
     def _inverse(self, y):
-        y = torch.where(
-            (torch.abs(y) <= 1.0), torch.clamp(y, -0.99999997, 0.99999997), y
-        )
+        y = torch.where((torch.abs(y) <= 1.0), torch.clamp(y, -0.99999997, 0.99999997), y)
         y = torch.atanh(y)
         return y
 
