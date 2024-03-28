@@ -23,10 +23,16 @@ to_np = lambda x: x.detach().cpu().numpy()
 class RandomCropResize(torch.nn.Module):
     def __init__(self, output_size):
         super(RandomCropResize, self).__init__()
+        # Ensure output_size is an int (for square resize) or tuple/list (for rectangular resize)
+        assert isinstance(output_size, (int, tuple, list)), "output_size must be int or tuple/list"
         self.output_size = output_size
 
     def forward(self, img):
-        original_width, original_height = img.size
+        # Assuming img is a tensor of shape [C, H, W] or [B, C, H, W]
+        if img.dim() == 4:
+            original_height, original_width = img.size(2), img.size(3)
+        else:
+            original_height, original_width = img.size(1), img.size(2)
 
         crop_width = int(original_width * random.uniform(0.9, 1.0))
         crop_height = int(original_height * random.uniform(0.9, 1.0))
@@ -41,6 +47,7 @@ class RandomCropResize(torch.nn.Module):
         else:
             start_y = 0
 
+        # Assuming crop is properly defined or you're using a function that correctly crops the tensor
         img_cropped = crop(img, start_y, start_x, crop_height, crop_width)
         img_resized = Resize(self.output_size)(img_cropped)
 

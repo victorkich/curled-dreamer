@@ -1,5 +1,6 @@
 import copy
 import torch
+torch.cuda.empty_cache()
 from torch import nn
 from torchvision.transforms import Compose
 
@@ -42,8 +43,13 @@ class WorldModel(nn.Module):
         self.encoder_target = networks.MultiEncoder(shapes, **config.encoder)
         self.encoder_target.load_state_dict(self.encoder.state_dict())
 
+        # Assuming you want to resize or crop the images to the same size (64x64 in this case)
+        image_shape = shapes['image']  # This should give you (64, 64, 3)
+        image_size = image_shape[:2]  # Extract just the spatial dimensions (64, 64)
+
+        # Initialize the random crop transformation with the correct size
         self.random_crop = Compose([
-            tools.RandomCropResize(shapes),
+            tools.RandomCropResize(image_size),
         ])
         # ---------------
 
@@ -122,10 +128,49 @@ class WorldModel(nn.Module):
             cont=config.cont_head["loss_scale"],
         )
 
+    #def compute_logits(self, z_anchor, z_pos):
+        # Assuming z_pos is already [batch_size, embed_size]
+    #    Wz = torch.matmul(self.W, z_pos.transpose(0, 1))
+        # Wz = torch.matmul(self.W, z_pos.T)
+    #    logits = torch.matmul(z_anchor, Wz)
+    #    return logits - torch.max(logits, 1)[0][:, None]
+
     def compute_logits(self, z_anchor, z_pos):
-        Wz = torch.matmul(self.W, z_pos.T)
-        logits = torch.matmul(z_anchor, Wz)
-        return logits - torch.max(logits, 1)[0][:, None]
+        # Reshape z_anchor and z_pos to [batch_size * sequence_length, embed_size]
+        z_anchor = z_anchor.view(-1, self.embed_size)
+        z_pos = z_pos.view(-1, self.embed_size)
+
+        # Compute logits
+        Wz = torch.matmul(z_pos, self.W.t())  # Transpose W for multiplication
+        logits = torch.matmul(z_anchor, Wz.t())  # Transpose Wz to match z_anchor's dimension for matmul
+
+        # Reshape logits back to [batch_size, sequence_length, sequence_length]
+        logits = logits.view(-1, 64, 64)
+
+        # Subtract the max for numerical stability
+        logits = logits - torch.max(logits, dim=2, keepdim=True)[0]
+
+        return logits
+
+    def preprocess_images(self, images):
+        """
+        Apply crop and resize transformations to a batch of sequences of images.
+        Expected input shape: [batch_size, sequence_length, height, width, channels].
+        Output shape will maintain the batch and sequence dimensions.
+        """
+        # Move the channel to the second position as expected by PyTorch convolutions
+        images = images.permute(0, 1, 4, 2, 3)
+        batch_size, seq_length, _, _, _ = images.shape
+        processed_images = []
+        for b in range(batch_size):
+            batch_images = []
+            for s in range(seq_length):
+                transformed_image = self.random_crop(images[b, s])
+                batch_images.append(transformed_image.unsqueeze(0))
+            # Stack along the sequence dimension and add to the list
+            processed_images.append(torch.cat(batch_images, dim=0).unsqueeze(0))
+        # Concatenate along the batch dimension
+        return torch.cat(processed_images, dim=0).permute(0, 1, 3, 4, 2)  # Move the channel back to the last position
 
     def _train(self, data):
         # action (batch_size, batch_length, act_dim)
@@ -135,8 +180,8 @@ class WorldModel(nn.Module):
         data = self.preprocess(data)
 
         # ---- CURL -----
-        transformed_anchor = torch.stack([self.random_crop(image) for image in data["image"]])
-        transformed_pos = torch.stack([self.random_crop(image) for image in data["image"]])
+        transformed_anchor = self.preprocess_images(data["image"])
+        transformed_pos = self.preprocess_images(data["image"])
         obs_anchor = data.copy()
         obs_pos = data.copy()
         obs_anchor["image"] = transformed_anchor
@@ -146,17 +191,18 @@ class WorldModel(nn.Module):
         with tools.RequiresGrad(self):
             with torch.cuda.amp.autocast(self._use_amp):
                 # ---- CURL -----
-                with torch.enable_grad():
-                    embed_anchor = self.encoder(obs_anchor)
                 with torch.no_grad():
                     embed_pos = self.encoder(obs_pos)
+                with torch.enable_grad():
+                    embed_anchor = self.encoder(obs_anchor)
 
                 logits = self.compute_logits(embed_anchor, embed_pos)
-                labels = torch.arange(logits.shape[0]).long()
+                logits = logits.view(-1, 2)  # Correctly reshaped for binary classification
+                labels = torch.arange(logits.shape[0], device=logits.device).long()
+                labels = labels % 2  # Ensure labels are only 0 or 1 for binary classification
                 contrastive_loss = self.cross_entropy_loss(logits, labels)
 
                 post, prior = self.dynamics.observe(embed_anchor, data["action"], data["is_first"])
-
                 # --------------
 
                 kl_free = self._config.kl_free
@@ -193,7 +239,7 @@ class WorldModel(nn.Module):
 
         metrics.update({f"{name}_loss": to_np(loss) for name, loss in losses.items()})
         # ---- CURL -----
-        metrics["cl_loss"] = contrastive_loss
+        metrics["cl_loss"] = to_np(contrastive_loss)
         # ---------------
 
         metrics["kl_free"] = kl_free

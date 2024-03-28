@@ -12,7 +12,7 @@ from ruamel.yaml import YAML
 sys.path.append(str(pathlib.Path(__file__).parent))
 
 import exploration as expl
-import models
+import models2 as models
 import tools
 import envs.wrappers as wrappers
 from parallel import Parallel, Damy
