@@ -10,6 +10,11 @@ import tools
 to_np = lambda x: x.detach().cpu().numpy()
 
 
+def soft_update_params(net, target_net, tau):
+    for param, target_param in zip(net.parameters(), target_net.parameters()):
+        target_param.data.copy_(tau * param.data + (1 - tau) * target_param.data)
+
+
 class RewardEMA:
     """running mean and std"""
 
@@ -39,6 +44,7 @@ class WorldModel(nn.Module):
         self.embed_size = self.encoder.outdim
 
         # ---- CURL -----
+        self.encoder_tau = 0.005
         self.W = nn.Parameter(torch.rand(self.embed_size, self.embed_size))
         self.encoder_target = networks.MultiEncoder(shapes, **config.encoder)
         self.encoder_target.load_state_dict(self.encoder.state_dict())
@@ -192,7 +198,7 @@ class WorldModel(nn.Module):
             with torch.cuda.amp.autocast(self._use_amp):
                 # ---- CURL -----
                 with torch.no_grad():
-                    embed_pos = self.encoder(obs_pos)
+                    embed_pos = self.encoder_target(obs_pos)
                 with torch.enable_grad():
                     embed_anchor = self.encoder(obs_anchor)
 
@@ -236,6 +242,7 @@ class WorldModel(nn.Module):
                 model_loss = sum(scaled.values()) + contrastive_loss + kl_loss
                 # ---------------
             metrics = self._model_opt(torch.mean(model_loss), self.parameters())
+            soft_update_params(self.encoder, self.encoder_target, self.encoder_tau)
 
         metrics.update({f"{name}_loss": to_np(loss) for name, loss in losses.items()})
         # ---- CURL -----
