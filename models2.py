@@ -161,6 +161,7 @@ class WorldModel(nn.Module):
         return logits
     """
 
+
     def compute_logits(self, z_anchor, z_pos):
         # Normaliza os vetores para ter magnitude 1, preparando para similaridade de cosseno
         z_anchor_norm = F.normalize(z_anchor, p=2, dim=-1)
