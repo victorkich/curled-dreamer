@@ -12,14 +12,52 @@ from torch.nn import functional as F
 from torch import distributions as torchd
 from torch.utils.tensorboard import SummaryWriter
 
-from torchvision.transforms import Resize
-from torchvision.transforms.functional import crop
 import random
 import torch
 
 to_np = lambda x: x.detach().cpu().numpy()
 
 
+class RandomCropResize(torch.nn.Module):
+    def __init__(self, output_size):
+        super(RandomCropResize, self).__init__()
+        # Ensure output_size is an int or tuple for the resize
+        assert isinstance(output_size, (int, tuple)), "output_size must be int or tuple"
+        if isinstance(output_size, int):
+            self.output_size = (output_size, output_size)
+        else:
+            self.output_size = output_size
+
+    def forward(self, img):
+        if img.dim() != 4:
+            raise ValueError("Expected input tensor to have 4 dimensions (B, C, H, W)")
+
+        n, _, h, w = img.size()
+        crop_max_width = w - self.output_size[0]
+        crop_max_height = h - self.output_size[1]
+
+        if crop_max_width > 0 and crop_max_height > 0:
+            w1 = torch.randint(0, crop_max_width + 1, (n,))
+            h1 = torch.randint(0, crop_max_height + 1, (n,))
+        else:
+            # If the requested output size is larger than the image size, we skip cropping
+            w1 = torch.zeros((n,), dtype=torch.int64)
+            h1 = torch.zeros((n,), dtype=torch.int64)
+
+        crops = []
+        for i in range(n):
+            crop = img[i, :, h1[i]:h1[i]+self.output_size[1], w1[i]:w1[i]+self.output_size[0]]
+            crops.append(crop)
+
+        # Stack cropped images along the batch dimension
+        cropped_imgs = torch.stack(crops)
+
+        # Resize the cropped images to the desired output size
+        resized_imgs = F.interpolate(cropped_imgs, size=self.output_size, mode='bilinear', align_corners=False)
+
+        return resized_imgs
+
+"""
 class RandomCropResize(torch.nn.Module):
     def __init__(self, output_size):
         super(RandomCropResize, self).__init__()
@@ -52,7 +90,7 @@ class RandomCropResize(torch.nn.Module):
         img_resized = Resize(self.output_size)(img_cropped)
 
         return img_resized
-
+"""
 
 def symlog(x):
     return torch.sign(x) * torch.log(torch.abs(x) + 1.0)

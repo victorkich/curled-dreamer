@@ -3,6 +3,7 @@ import torch
 torch.cuda.empty_cache()
 from torch import nn
 from torchvision.transforms import Compose
+import torch.nn.functional as F
 
 import networks
 import tools
@@ -141,6 +142,7 @@ class WorldModel(nn.Module):
     #    logits = torch.matmul(z_anchor, Wz)
     #    return logits - torch.max(logits, 1)[0][:, None]
 
+    """
     def compute_logits(self, z_anchor, z_pos):
         # Reshape z_anchor and z_pos to [batch_size * sequence_length, embed_size]
         z_anchor = z_anchor.view(-1, self.embed_size)
@@ -155,6 +157,22 @@ class WorldModel(nn.Module):
 
         # Subtract the max for numerical stability
         logits = logits - torch.max(logits, dim=2, keepdim=True)[0]
+
+        return logits
+    """
+
+
+    def compute_logits(self, z_anchor, z_pos):
+        # Normaliza os vetores para ter magnitude 1, preparando para similaridade de cosseno
+        z_anchor_norm = F.normalize(z_anchor, p=2, dim=-1)
+        z_pos_norm = F.normalize(z_pos, p=2, dim=-1)
+
+        # Calcula os logits usando produto escalar (equivalente à similaridade de cosseno após a normalização)
+        logits = torch.matmul(z_anchor_norm, z_pos_norm.transpose(0, 1))
+
+        # Aplicar uma temperatura, se necessário, para ajustar a escala dos logits
+        temperature = 0.07  # Temperatura comum para contrastive learning
+        logits /= temperature
 
         return logits
 
@@ -205,8 +223,11 @@ class WorldModel(nn.Module):
                 logits = self.compute_logits(embed_anchor, embed_pos)
                 logits = logits.view(-1, 2)  # Correctly reshaped for binary classification
                 labels = torch.arange(logits.shape[0], device=logits.device).long()
-                labels = labels % 2  # Ensure labels are only 0 or 1 for binary classification
-                contrastive_loss = self.cross_entropy_loss(logits, labels)
+                # labels = labels % 2  # Ensure labels are only 0 or 1 for binary classification
+                # batch_size = z_anchor.shape[0]
+                # labels = torch.arange(batch_size).to(logits.device)
+                contrastive_loss = F.cross_entropy(logits, labels)
+                # contrastive_loss = self.cross_entropy_loss(logits, labels)
 
                 post, prior = self.dynamics.observe(embed_anchor, data["action"], data["is_first"])
                 # --------------
@@ -239,6 +260,7 @@ class WorldModel(nn.Module):
                     for key, value in losses.items()
                 }
                 # ---- CURL -----
+                scaled.pop('decoder', None)
                 model_loss = sum(scaled.values()) + contrastive_loss + kl_loss
                 # ---------------
             metrics = self._model_opt(torch.mean(model_loss), self.parameters())
