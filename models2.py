@@ -125,7 +125,7 @@ class WorldModel(nn.Module):
         # ---- CURL -----
         # self.CURL = CURL(self.encoder, self.encoder_target, self.heads["decoder"], config)
         # self.cpc_optimizer = torch.optim.Adam(self.CURL.parameters(), lr=config.encoder_lr)
-        self.cross_entropy_loss = nn.CrossEntropyLoss()
+        #self.cross_entropy_loss = nn.CrossEntropyLoss()
         # ---------------
 
         print(f"Optimizer model_opt has {sum(param.numel() for param in self.parameters())} variables.")
@@ -142,7 +142,7 @@ class WorldModel(nn.Module):
     #    logits = torch.matmul(z_anchor, Wz)
     #    return logits - torch.max(logits, 1)[0][:, None]
 
-    """
+
     def compute_logits(self, z_anchor, z_pos):
         # Reshape z_anchor and z_pos to [batch_size * sequence_length, embed_size]
         z_anchor = z_anchor.view(-1, self.embed_size)
@@ -159,11 +159,12 @@ class WorldModel(nn.Module):
         logits = logits - torch.max(logits, dim=2, keepdim=True)[0]
 
         return logits
+
     """
-
-
     def compute_logits(self, z_anchor, z_pos):
         # Normaliza os vetores para ter magnitude 1, preparando para similaridade de cosseno
+        print("Z Anchor Shape: ", z_anchor.shape)
+        print("Z Pos Shape: ", z_pos.shape)
         z_anchor_norm = F.normalize(z_anchor, p=2, dim=-1)
         z_pos_norm = F.normalize(z_pos, p=2, dim=-1)
 
@@ -175,6 +176,7 @@ class WorldModel(nn.Module):
         logits /= temperature
 
         return logits
+    """
 
     def preprocess_images(self, images):
         """
@@ -206,10 +208,12 @@ class WorldModel(nn.Module):
         # ---- CURL -----
         transformed_anchor = self.preprocess_images(data["image"])
         transformed_pos = self.preprocess_images(data["image"])
+
         obs_anchor = data.copy()
         obs_pos = data.copy()
         obs_anchor["image"] = transformed_anchor
         obs_pos["image"] = transformed_pos
+
         # ---------------
 
         with tools.RequiresGrad(self):
@@ -223,13 +227,13 @@ class WorldModel(nn.Module):
                 logits = self.compute_logits(embed_anchor, embed_pos)
                 logits = logits.view(-1, 2)  # Correctly reshaped for binary classification
                 labels = torch.arange(logits.shape[0], device=logits.device).long()
-                # labels = labels % 2  # Ensure labels are only 0 or 1 for binary classification
+                labels = labels % 2  # Ensure labels are only 0 or 1 for binary classification
                 # batch_size = z_anchor.shape[0]
                 # labels = torch.arange(batch_size).to(logits.device)
                 contrastive_loss = F.cross_entropy(logits, labels)
                 # contrastive_loss = self.cross_entropy_loss(logits, labels)
+                post, prior = self.dynamics.observe(embed_anchor, transformed_anchor["action"], transformed_anchor["is_first"])
 
-                post, prior = self.dynamics.observe(embed_anchor, data["action"], data["is_first"])
                 # --------------
 
                 kl_free = self._config.kl_free
@@ -252,7 +256,7 @@ class WorldModel(nn.Module):
                         preds[name] = pred
                 losses = {}
                 for name, pred in preds.items():
-                    loss = -pred.log_prob(data[name])
+                    loss = -pred.log_prob(transformed_anchor[name])
                     assert loss.shape == embed_anchor.shape[:2], (name, loss.shape)
                     losses[name] = loss
                 scaled = {

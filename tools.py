@@ -11,13 +11,15 @@ from torch import nn
 from torch.nn import functional as F
 from torch import distributions as torchd
 from torch.utils.tensorboard import SummaryWriter
+from torchvision.transforms import Resize
+from torchvision.transforms.functional import crop
 
 import random
 import torch
 
 to_np = lambda x: x.detach().cpu().numpy()
 
-
+"""
 class RandomCropResize(torch.nn.Module):
     def __init__(self, output_size):
         super(RandomCropResize, self).__init__()
@@ -56,8 +58,8 @@ class RandomCropResize(torch.nn.Module):
         resized_imgs = F.interpolate(cropped_imgs, size=self.output_size, mode='bilinear', align_corners=False)
 
         return resized_imgs
-
 """
+
 class RandomCropResize(torch.nn.Module):
     def __init__(self, output_size):
         super(RandomCropResize, self).__init__()
@@ -72,8 +74,8 @@ class RandomCropResize(torch.nn.Module):
         else:
             original_height, original_width = img.size(1), img.size(2)
 
-        crop_width = int(original_width * random.uniform(0.9, 1.0))
-        crop_height = int(original_height * random.uniform(0.9, 1.0))
+        crop_width = int(original_width * random.uniform(0.8, 1.0))
+        crop_height = int(original_height * random.uniform(0.8, 1.0))
 
         if original_width > crop_width:
             start_x = random.randint(0, original_width - crop_width)
@@ -90,7 +92,7 @@ class RandomCropResize(torch.nn.Module):
         img_resized = Resize(self.output_size)(img_cropped)
 
         return img_resized
-"""
+
 
 def symlog(x):
     return torch.sign(x) * torch.log(torch.abs(x) + 1.0)

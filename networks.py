@@ -191,7 +191,9 @@ class RSSM(nn.Module):
                 )
 
         prior = self.img_step(prev_state, prev_action)
+        # print("embed.shape", embed.shape)
         x = torch.cat([prior["deter"], embed], -1)
+        # print("x.shape", x.shape)
         # (batch_size, prior_deter + embed) -> (batch_size, hidden)
         x = self._obs_out_layers(x)
         # (batch_size, hidden) -> (batch_size, stoch, discrete_num)
