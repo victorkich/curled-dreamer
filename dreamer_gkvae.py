@@ -90,6 +90,7 @@ class Dreamer(nn.Module):
             latent, action = state
         obs = self._wm.preprocess(obs)
         # print("obs shape", obs["image"].shape)
+
         z_combined, _, _, _, _ = self._wm.gk_vae(obs)
         # print("z_combined shape", z_combined.shape)
         latent, _ = self._wm.dynamics.obs_step(latent, action, z_combined, obs["is_first"])

@@ -34,11 +34,12 @@ class RewardEMA:
 
 
 class GKVae(nn.Module):
-    def __init__(self, encoder_common, encoder_unique, decoder):
+    def __init__(self, encoder_common, encoder_unique, decoder, dynamics):
         super(GKVae, self).__init__()
         self.encoder_common = encoder_common
         self.encoder_unique = encoder_unique
         self.decoder = decoder
+        self.dynamics = dynamics
 
     def reparameterize(self, mu, log_var):
         std = torch.exp(0.5 * log_var)
@@ -58,12 +59,17 @@ class GKVae(nn.Module):
         # print("z_unique.shape", z_unique.shape)
         z_combined = torch.cat([z_common, z_unique], dim=1)
         # Decode
-        # reconstructed = self.decoder(z_combined)
+        # z_combined_reshaped = z_combined.transpose(-2, -1)
+        # reconstructed = self.decoder(z_combined_reshaped)  # ["image"].mode()
+        # reconstructed = self.decoder(z_combined_reshaped)
         return z_combined, mu_common, log_var_common, mu_unique, log_var_unique
 
-    def loss_function(self, z_combined, mu_common, log_var_common, mu_unique, log_var_unique):
+    def loss_function(self, z_combined, x, mu_common, log_var_common, mu_unique, log_var_unique):
         # Reconstruction loss (e.g., Mean Squared Error)
-        # recon_loss = F.mse_loss(recon_x, x, reduction='sum')
+        # states, _ = self.dynamics.observe(z_combined, x["action"], x["is_first"])
+        # recon_x = self.decoder(self.dynamics.get_feat(states))["image"].mode()
+
+        # recon_loss = F.mse_loss(recon_x, x["image"], reduction='sum')
         # KL Divergence for common information
         kl_div_common = -0.5 * torch.sum(1 + log_var_common - mu_common.pow(2) - log_var_common.exp())
         # KL Divergence for unique information
@@ -113,7 +119,9 @@ class WorldModel(nn.Module):
             feat_size, shapes, **config.decoder
         )
 
-        self.gk_vae = GKVae(encoder_common=self.encoder_common, encoder_unique=self.encoder_unique, decoder=self.heads["decoder"])
+        self.gk_vae = GKVae(encoder_common=self.encoder_common,
+                            encoder_unique=self.encoder_unique,
+                            decoder=self.heads["decoder"], dynamics=self.dynamics)
 
         self.heads["reward"] = networks.MLP(
             feat_size,
@@ -170,7 +178,7 @@ class WorldModel(nn.Module):
             with torch.cuda.amp.autocast(self._use_amp):
                 z_combined, mu_common, log_var_common, mu_unique, log_var_unique = self.gk_vae(data)
                 # print("z_combined.shape", z_combined.shape)
-                gk_vae_loss = self.gk_vae.loss_function(z_combined, mu_common, log_var_common,
+                gk_vae_loss = self.gk_vae.loss_function(z_combined, data, mu_common, log_var_common,
                                                         mu_unique, log_var_unique)
 
                 post, prior = self.dynamics.observe(z_combined, data["action"], data["is_first"])

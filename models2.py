@@ -232,7 +232,7 @@ class WorldModel(nn.Module):
                 # labels = torch.arange(batch_size).to(logits.device)
                 contrastive_loss = F.cross_entropy(logits, labels)
                 # contrastive_loss = self.cross_entropy_loss(logits, labels)
-                post, prior = self.dynamics.observe(embed_anchor, transformed_anchor["action"], transformed_anchor["is_first"])
+                post, prior = self.dynamics.observe(embed_anchor, obs_anchor["action"], obs_anchor["is_first"])
 
                 # --------------
 
@@ -256,7 +256,7 @@ class WorldModel(nn.Module):
                         preds[name] = pred
                 losses = {}
                 for name, pred in preds.items():
-                    loss = -pred.log_prob(transformed_anchor[name])
+                    loss = -pred.log_prob(obs_anchor[name])
                     assert loss.shape == embed_anchor.shape[:2], (name, loss.shape)
                     losses[name] = loss
                 scaled = {

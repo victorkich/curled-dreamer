@@ -291,6 +291,33 @@ class RSSM(nn.Module):
 
         return loss, value, dyn_loss, rep_loss
 
+    def jsd_loss(self, post, prior, free, dyn_scale, rep_scale):
+        kld = torchd.kl.kl_divergence
+        m = lambda p, q: torchd.Distribution.mean((p + q) / 2)
+
+        dist = lambda x: self.get_dist(x)
+        sg = lambda x: {k: v.detach() for k, v in x.items()}
+
+        post_dist = dist(post) if self._discrete else dist(post)._dist
+        prior_dist = dist(prior) if self._discrete else dist(prior)._dist
+        sg_post_dist = dist(sg(post)) if self._discrete else dist(sg(post))._dist
+        sg_prior_dist = dist(sg(prior)) if self._discrete else dist(sg(prior))._dist
+
+        m_rep = m(post_dist, sg_prior_dist)
+        m_dyn = m(sg_post_dist, prior_dist)
+
+        rep_loss = value = 0.5 * (kld(post_dist, m_rep) + kld(sg_prior_dist, m_rep))
+        dyn_loss = 0.5 * (kld(sg_post_dist, m_dyn) + kld(prior_dist, m_dyn))
+
+        # Clip the losses to be above 'free'
+        rep_loss = torch.clip(rep_loss, min=free)
+        dyn_loss = torch.clip(dyn_loss, min=free)
+
+        # Combine the losses with their respective scales
+        loss = dyn_scale * dyn_loss + rep_scale * rep_loss
+
+        return loss, value, dyn_loss, rep_loss
+
 
 class MultiEncoder(nn.Module):
     def __init__(
