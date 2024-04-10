@@ -122,12 +122,6 @@ class WorldModel(nn.Module):
             use_amp=self._use_amp,
         )
 
-        # ---- CURL -----
-        # self.CURL = CURL(self.encoder, self.encoder_target, self.heads["decoder"], config)
-        # self.cpc_optimizer = torch.optim.Adam(self.CURL.parameters(), lr=config.encoder_lr)
-        #self.cross_entropy_loss = nn.CrossEntropyLoss()
-        # ---------------
-
         print(f"Optimizer model_opt has {sum(param.numel() for param in self.parameters())} variables.")
         # other losses are scaled by 1.0.
         self._scales = dict(

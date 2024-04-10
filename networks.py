@@ -363,7 +363,6 @@ def mean_of_distributions(p, q):
     return new_dist
 
 
-
 class MultiEncoder(nn.Module):
     def __init__(
         self,
