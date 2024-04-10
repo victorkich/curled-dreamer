@@ -291,22 +291,33 @@ class RSSM(nn.Module):
 
         return loss, value, dyn_loss, rep_loss
 
-    def jsd_loss(self, post, prior, free, dyn_scale, rep_scale):
+    def jsd_loss(self, post, prior, free, dyn_scale, rep_scale, temperature=1.0):
         kld = torchd.kl.kl_divergence
-        m = lambda p, q: torchd.Distribution.mean((p + q) / 2)
 
         dist = lambda x: self.get_dist(x)
         sg = lambda x: {k: v.detach() for k, v in x.items()}
 
-        post_dist = dist(post) if self._discrete else dist(post)._dist
-        prior_dist = dist(prior) if self._discrete else dist(prior)._dist
-        sg_post_dist = dist(sg(post)) if self._discrete else dist(sg(post))._dist
-        sg_prior_dist = dist(sg(prior)) if self._discrete else dist(sg(prior))._dist
+        # Retrieve distributions
+        post_dist = dist(post)
+        prior_dist = dist(prior)
+        sg_post_dist = dist(sg(post))
+        sg_prior_dist = dist(sg(prior))
 
-        m_rep = m(post_dist, sg_prior_dist)
-        m_dyn = m(sg_post_dist, prior_dist)
+        # Check and apply Gumbel-Softmax approximation if applicable
+        if self._discrete:
+            if hasattr(post_dist, 'logits'):
+                post_dist = gumbel_softmax_approximation(post_dist.logits, temperature)
+            if hasattr(prior_dist, 'logits'):
+                prior_dist = gumbel_softmax_approximation(prior_dist.logits, temperature)
+            if hasattr(sg_post_dist, 'logits'):
+                sg_post_dist = gumbel_softmax_approximation(sg_post_dist.logits, temperature)
+            if hasattr(sg_prior_dist, 'logits'):
+                sg_prior_dist = gumbel_softmax_approximation(sg_prior_dist.logits, temperature)
 
-        rep_loss = value = 0.5 * (kld(post_dist, m_rep) + kld(sg_prior_dist, m_rep))
+        m_rep = mean_of_distributions(post_dist, sg_prior_dist)
+        m_dyn = mean_of_distributions(sg_post_dist, prior_dist)
+
+        rep_loss = 0.5 * (kld(post_dist, m_rep) + kld(sg_prior_dist, m_rep))
         dyn_loss = 0.5 * (kld(sg_post_dist, m_dyn) + kld(prior_dist, m_dyn))
 
         # Clip the losses to be above 'free'
@@ -316,7 +327,41 @@ class RSSM(nn.Module):
         # Combine the losses with their respective scales
         loss = dyn_scale * dyn_loss + rep_scale * rep_loss
 
-        return loss, value, dyn_loss, rep_loss
+        return loss, rep_loss, dyn_loss, rep_loss
+
+
+def gumbel_softmax_approximation(logits, temperature=1.0):
+    # This function assumes `logits` are the unnormalized log probabilities (logits) of the categorical distribution
+    gumbel_dist = torchd.gumbel.Gumbel(0, 1)
+    gumbels = gumbel_dist.sample(logits.shape).to(logits.device)
+    y_soft = logits + gumbels
+    return torch.nn.functional.softmax(y_soft / temperature, dim=-1)
+
+def mean_of_distributions(p, q):
+    # Get the base distributions from the Independent distributions
+    base_p = p.base_dist
+    base_q = q.base_dist
+
+    # Compute the mean of the base distributions
+    mean_p = base_p.mean
+    mean_q = base_q.mean
+
+    # Get the variance if the base distributions have it, or square the scale otherwise
+    var_p = base_p.variance if hasattr(base_p, 'variance') else base_p.scale.pow(2)
+    var_q = base_q.variance if hasattr(base_q, 'variance') else base_q.scale.pow(2)
+
+    # Compute the mean of the means
+    mean_m = (mean_p + mean_q) / 2
+
+    # Compute the mean of the variances
+    var_m = (var_p + var_q) / 2
+
+    # Since var_m is already the average variance for each dimension, we don't need to construct a diagonal matrix;
+    # we can use var_m directly as the scale for the new distribution.
+    # Just make sure to take the square root of the variance to get the standard deviation (scale).
+    new_dist = torchd.Independent(torchd.Normal(mean_m, var_m.sqrt()), 1)
+    return new_dist
+
 
 
 class MultiEncoder(nn.Module):
