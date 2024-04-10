@@ -46,9 +46,9 @@ class WorldModel(nn.Module):
 
         # ---- CURL -----
         self.encoder_tau = 0.005
-        # self.W = nn.Parameter(torch.rand(self.embed_size, self.embed_size))
-        # num_params = self.W.numel()  # Usando numel() para obter o número total de elementos
-        # print(f"Número de parâmetros: {num_params}")
+        self.W = nn.Parameter(torch.rand(self.embed_size, self.embed_size))
+        num_params = self.W.numel()  # Usando numel() para obter o número total de elementos
+        print(f"Número de parâmetros: {num_params}")
 
         self.encoder_target = networks.MultiEncoder(shapes, **config.encoder)
         self.encoder_target.load_state_dict(self.encoder.state_dict())
@@ -138,8 +138,8 @@ class WorldModel(nn.Module):
         z_pos = z_pos.view(-1, self.embed_size)
 
         # Compute logits
-        # Wz = torch.matmul(z_pos, self.W.t())  # Transpose W for multiplication
-        logits = torch.matmul(z_anchor, z_pos.t())  # Transpose Wz to match z_anchor's dimension for matmul
+        Wz = torch.matmul(z_pos, self.W.t())  # Transpose W for multiplication
+        logits = torch.matmul(z_anchor, Wz.t())  # Transpose Wz to match z_anchor's dimension for matmul
 
         # Reshape logits back to [batch_size, sequence_length, sequence_length]
         logits = logits.view(-1, 64, 64)
