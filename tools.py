@@ -16,6 +16,8 @@ from torchvision.transforms.functional import crop
 
 import random
 import torch
+import functools
+import envs.wrappers as wrappers
 
 to_np = lambda x: x.detach().cpu().numpy()
 
@@ -313,7 +315,7 @@ def simulate(
                 save_episodes(directory, {envs[i].id: cache[envs[i].id]})
                 length = len(cache[envs[i].id]["reward"]) - 1
                 score = float(np.array(cache[envs[i].id]["reward"]).sum())
-                video = cache[envs[i].id]["image"]
+                # video = cache[envs[i].id]["image"]
                 # record logs given from environments
                 for key in list(cache[envs[i].id].keys()):
                     if "log_" in key:
@@ -341,7 +343,7 @@ def simulate(
 
                     score = sum(eval_scores) / len(eval_scores)
                     length = sum(eval_lengths) / len(eval_lengths)
-                    logger.video(f"eval_policy", np.array(video)[None])
+                    # logger.video(f"eval_policy", np.array(video)[None])
 
                     if len(eval_scores) >= episodes and not eval_done:
                         logger.scalar(f"eval_return", score)
@@ -355,6 +357,196 @@ def simulate(
             # FIFO
             cache.popitem(last=False)
     return (step - steps, episode - episodes, done, length, obs, agent_state, reward)
+
+
+def make_env(config, mode, id):
+    suite, task = config.task.split("_", 1)
+    if suite == "dmc":
+        import envs.dmc as dmc
+
+        env = dmc.DeepMindControl(
+            task, config.action_repeat, config.size, seed=config.seed + id
+        )
+        env = wrappers.NormalizeActions(env)
+    elif suite == "atari":
+        import envs.atari as atari
+
+        env = atari.Atari(
+            task,
+            config.action_repeat,
+            config.size,
+            gray=config.grayscale,
+            noops=config.noops,
+            lives=config.lives,
+            sticky=config.stickey,
+            actions=config.actions,
+            resize=config.resize,
+            seed=config.seed + id,
+        )
+        env = wrappers.OneHotAction(env)
+    elif suite == "dmlab":
+        import envs.dmlab as dmlab
+
+        env = dmlab.DeepMindLabyrinth(
+            task,
+            mode if "train" in mode else "test",
+            config.action_repeat,
+            seed=config.seed + id,
+        )
+        env = wrappers.OneHotAction(env)
+    elif suite == "memorymaze":
+        from envs.memorymaze import MemoryMaze
+
+        env = MemoryMaze(task, seed=config.seed + id)
+        env = wrappers.OneHotAction(env)
+    elif suite == "crafter":
+        import envs.crafter as crafter
+
+        env = crafter.Crafter(task, config.size, seed=config.seed + id)
+        env = wrappers.OneHotAction(env)
+    elif suite == "minecraft":
+        import envs.minecraft as minecraft
+
+        env = minecraft.make_env(task, size=config.size, break_speed=config.break_speed)
+        env = wrappers.OneHotAction(env)
+    else:
+        raise NotImplementedError(suite)
+    env = wrappers.TimeLimit(env, config.time_limit)
+    env = wrappers.SelectAction(env, key="action")
+    env = wrappers.UUID(env)
+    if suite == "minecraft":
+        env = wrappers.RewardObs(env)
+    return env
+
+
+def train_parallel(agent, data_queue, config, logdir):
+    while agent._step < config.steps + config.eval_every:
+        if data_queue.empty():
+            continue
+        obs, done, agent_state = data_queue.get()
+        action, agent_state = agent(obs, done, agent_state, training=True)
+
+        items_to_save = {"agent_state_dict": agent.state_dict(), "optims_state_dict": recursively_collect_optim_state_dict(agent)}
+        torch.save(items_to_save, logdir / "latest.pt")
+
+
+def simulate_parallel(agent, cache, logger, data_queue, config, is_eval):
+    env = [functools.partial(make_env, config, "train")]
+
+    state = None
+    if is_eval:
+        episodes = config.eval_episode_num
+        directory = config.evaldir
+        steps = 0
+    else:
+        limit = config.dataset_size
+        steps = config.eval_every
+
+    while agent._step < config.steps + config.eval_every:
+        # initialize or unpack simulation state
+        if state is None:
+            step, episode = 0, 0
+            done = np.ones(len(env), bool)
+            length = np.zeros(len(env), np.int32)
+            obs = [None] * len(env)
+            agent_state = None
+            reward = [0] * len(env)
+        else:
+            step, episode, done, length, obs, agent_state, reward = state
+        while (steps and step < steps) or (episodes and episode < episodes):
+            # reset envs if necessary
+            if done.any():
+                indices = [index for index, d in enumerate(done) if d]
+                results = [env.reset() for i in indices]
+                results = [r() for r in results]
+                for index, result in zip(indices, results):
+                    t = result.copy()
+                    t = {k: convert(v) for k, v in t.items()}
+                    # action will be added to transition in add_to_cache
+                    t["reward"] = 0.0
+                    t["discount"] = 1.0
+                    # initial state should be added to cache
+                    add_to_cache(cache, env[index].id, t)
+                    # replace obs with done by initial state
+                    obs[index] = result
+            # step agents
+            obs = {k: np.stack([o[k] for o in obs]) for k in obs[0] if "log_" not in k}
+            data_queue.put((obs, done, agent_state))
+            action, agent_state = agent(obs, done, agent_state, training=False, eval=is_eval)
+            if isinstance(action, dict):
+                action = [{k: np.array(action[k][i].detach().cpu()) for k in action} for i in range(len(env))]
+            else:
+                action = np.array(action)
+            assert len(action) == len(env)
+            # step envs
+            results = [e.step(a) for e, a in zip(env, action)]
+            results = [r() for r in results]
+            obs, reward, done = zip(*[p[:3] for p in results])
+            obs = list(obs)
+            reward = list(reward)
+            done = np.stack(done)
+            episode += int(done.sum())
+            length += 1
+            step += len(env)
+            length *= 1 - done
+            # add to cache
+            for a, result, envi in zip(action, results, env):
+                o, r, d, info = result
+                o = {k: convert(v) for k, v in o.items()}
+                transition = o.copy()
+                if isinstance(a, dict):
+                    transition.update(a)
+                else:
+                    transition["action"] = a
+                transition["reward"] = r
+                transition["discount"] = info.get("discount", np.array(1 - float(d)))
+                add_to_cache(cache, envi.id, transition)
+
+            if done.any():
+                indices = [index for index, d in enumerate(done) if d]
+                # logging for done episode
+                for i in indices:
+                    save_episodes(directory, {env[i].id: cache[env[i].id]})
+                    length = len(cache[env[i].id]["reward"]) - 1
+                    score = float(np.array(cache[env[i].id]["reward"]).sum())
+                    # record logs given from environments
+                    for key in list(cache[env[i].id].keys()):
+                        if "log_" in key:
+                            logger.scalar(key, float(np.array(cache[env[i].id][key]).sum()))
+                            # log items won't be used later
+                            cache[env[i].id].pop(key)
+
+                    if not is_eval:
+                        step_in_dataset = erase_over_episodes(cache, limit)
+                        logger.scalar(f"dataset_size", step_in_dataset)
+                        logger.scalar(f"train_return", score)
+                        logger.scalar(f"train_length", length)
+                        logger.scalar(f"train_episodes", len(cache))
+                        logger.write(step=logger.step)
+                    else:
+                        if not "eval_lengths" in locals():
+                            eval_lengths = []
+                            eval_scores = []
+                            eval_done = False
+                        # start counting scores for evaluation
+                        eval_scores.append(score)
+                        eval_lengths.append(length)
+
+                        score = sum(eval_scores) / len(eval_scores)
+                        length = sum(eval_lengths) / len(eval_lengths)
+
+                        if len(eval_scores) >= episodes and not eval_done:
+                            logger.scalar(f"eval_return", score)
+                            logger.scalar(f"eval_length", length)
+                            logger.scalar(f"eval_episodes", len(eval_scores))
+                            logger.write(step=logger.step)
+                            eval_done = True
+        if is_eval:
+            # keep only last item for saving memory. this cache is used for video_pred later
+            while len(cache) > 1:
+                # FIFO
+                cache.popitem(last=False)
+        state = (step - steps, episode - episodes, done, length, obs, agent_state, reward)
 
 
 def add_to_cache(cache, id, transition):
