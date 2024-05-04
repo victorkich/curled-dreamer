@@ -18,6 +18,7 @@ def soft_update_params(net, target_net, tau):
 
 class RewardEMA:
     """running mean and std"""
+
     def __init__(self, device, alpha=1e-2):
         self.device = device
         self.alpha = alpha
@@ -46,9 +47,6 @@ class WorldModel(nn.Module):
         # ---- CURL -----
         self.encoder_tau = 0.005
         self.W = nn.Parameter(torch.rand(self.embed_size, self.embed_size))
-        num_params = self.W.numel()  # Usando numel() para obter o número total de elementos
-        print(f"Número de parâmetros: {num_params}")
-
         self.encoder_target = networks.MultiEncoder(shapes, **config.encoder)
         self.encoder_target.load_state_dict(self.encoder.state_dict())
 
@@ -57,7 +55,9 @@ class WorldModel(nn.Module):
         image_size = image_shape[:2]  # Extract just the spatial dimensions (64, 64)
 
         # Initialize the random crop transformation with the correct size
-        self.random_crop = tools.RandomCropResize(image_size).to(config.device)
+        self.random_crop = Compose([
+            tools.RandomCropResize(image_size),
+        ])
         # ---------------
 
         self.dynamics = networks.RSSM(
@@ -82,7 +82,9 @@ class WorldModel(nn.Module):
             feat_size = config.dyn_stoch * config.dyn_discrete + config.dyn_deter
         else:
             feat_size = config.dyn_stoch + config.dyn_deter
-
+        self.heads["decoder"] = networks.MultiDecoder(
+            feat_size, shapes, **config.decoder
+        )
         self.heads["reward"] = networks.MLP(
             feat_size,
             (255,) if config.reward_head["dist"] == "symlog_disc" else (),
@@ -107,7 +109,8 @@ class WorldModel(nn.Module):
             device=config.device,
             name="Cont",
         )
-
+        for name in config.grad_heads:
+            assert name in self.heads, name
         self._model_opt = tools.Optimizer(
             "model",
             self.parameters(),
@@ -143,40 +146,53 @@ class WorldModel(nn.Module):
 
         return logits
 
-    def preprocess_images_optimized(self, images):
+    def preprocess_images(self, images):
         """
         Apply crop and resize transformations to a batch of sequences of images.
-        This version assumes that RandomCropResize can handle batches of images.
+        Expected input shape: [batch_size, sequence_length, height, width, channels].
+        Output shape will maintain the batch and sequence dimensions.
         """
-        images = images.permute(0, 1, 4, 2, 3)  # Reorder channels for PyTorch
-        # Apply transformation in a batch operation
-        transformed_images = self.random_crop(images.view(-1, *images.shape[2:]))
-        # Reshape back to the original batch and sequence dimensions
-        return transformed_images.view(*images.shape[:2], *transformed_images.shape[1:]).permute(0, 1, 3, 4, 2)
+        # Move the channel to the second position as expected by PyTorch convolutions
+        images = images.permute(0, 1, 4, 2, 3)
+        batch_size, seq_length, _, _, _ = images.shape
+        processed_images = []
+        for b in range(batch_size):
+            batch_images = []
+            for s in range(seq_length):
+                transformed_image = self.random_crop(images[b, s])
+                # transformed_image = self.random_crop(images[b, s])
+                batch_images.append(transformed_image.unsqueeze(0))
+            # Stack along the sequence dimension and add to the list
+            processed_images.append(torch.cat(batch_images, dim=0).unsqueeze(0))
+        # Concatenate along the batch dimension
+        return torch.cat(processed_images, dim=0).permute(0, 1, 3, 4, 2)  # Move the channel back to the last position
 
     def _train(self, data):
-        obs_anchor = self.preprocess(data)
-        obs_pos = obs_anchor.copy()
-        obs_pos["image"] = self.preprocess_images_optimized(obs_anchor["image"])
-        obs_anchor["image"] = self.preprocess_images_optimized(obs_anchor["image"])
+        data = self.preprocess(data)
+        obs_anchor = data.copy()
+        obs_pos = data.copy()
+        obs_pos["image"] = self.preprocess_images(obs_pos["image"])
+        obs_anchor["image"] = self.preprocess_images(obs_anchor["image"])
 
         with tools.RequiresGrad(self):
             with torch.cuda.amp.autocast(self._use_amp):
                 with torch.no_grad():
                     embed_pos = self.encoder_target(obs_pos)
-                embed_anchor = self.encoder(obs_anchor)
+                with torch.enable_grad():
+                    embed_anchor = self.encoder(obs_anchor)
 
-                logits = self.compute_logits(embed_anchor, embed_pos).view(-1, 2)
-                labels = torch.arange(logits.shape[0], device=logits.device) % 2
+                logits = self.compute_logits(embed_anchor, embed_pos)
+                logits = logits.view(-1, 2)  # Correctly reshaped for binary classification
+                labels = torch.arange(logits.shape[0], device=logits.device).long()
+                labels = labels % 2  # Ensure labels are only 0 or 1 for binary classification
                 contrastive_loss = F.cross_entropy(logits, labels)
                 post, prior = self.dynamics.observe(embed_anchor, obs_anchor["action"], obs_anchor["is_first"])
 
                 kl_free = self._config.kl_free
                 dyn_scale = self._config.dyn_scale
                 rep_scale = self._config.rep_scale
-                kl_loss, kl_value, dyn_loss, rep_loss = self.dynamics.kl_loss(
-                    post, prior, kl_free, dyn_scale, rep_scale
-                )
+                kl_loss, kl_value, dyn_loss, rep_loss = self.dynamics.kl_loss(post, prior, kl_free, dyn_scale, rep_scale)
+
                 assert kl_loss.shape == embed_anchor.shape[:2], kl_loss.shape
 
                 preds = {}
@@ -198,7 +214,6 @@ class WorldModel(nn.Module):
                     key: value * self._scales.get(key, 1.0)
                     for key, value in losses.items()
                 }
-
                 model_loss = sum(scaled.values()) + contrastive_loss + kl_loss
             metrics = self._model_opt(torch.mean(model_loss), self.parameters())
             soft_update_params(self.encoder, self.encoder_target, self.encoder_tau)
@@ -213,18 +228,9 @@ class WorldModel(nn.Module):
         metrics["kl"] = to_np(torch.mean(kl_value))
 
         with torch.cuda.amp.autocast(self._use_amp):
-            metrics["prior_ent"] = to_np(
-                torch.mean(self.dynamics.get_dist(prior).entropy())
-            )
-            metrics["post_ent"] = to_np(
-                torch.mean(self.dynamics.get_dist(post).entropy())
-            )
-            context = dict(
-                embed=embed_anchor,
-                feat=self.dynamics.get_feat(post),
-                kl=kl_value,
-                postent=self.dynamics.get_dist(post).entropy(),
-            )
+            metrics["prior_ent"] = to_np(torch.mean(self.dynamics.get_dist(prior).entropy()))
+            metrics["post_ent"] = to_np(torch.mean(self.dynamics.get_dist(post).entropy()))
+            context = dict(embed=embed_anchor, feat=self.dynamics.get_feat(post), kl=kl_value, postent=self.dynamics.get_dist(post).entropy())
         post = {k: v.detach() for k, v in post.items()}
         return post, context, metrics
 
@@ -243,6 +249,25 @@ class WorldModel(nn.Module):
         obs["cont"] = torch.Tensor(1.0 - obs["is_terminal"]).unsqueeze(-1)
         obs = {k: torch.Tensor(v).to(self._config.device) for k, v in obs.items()}
         return obs
+
+    def video_pred(self, data):
+        data = self.preprocess(data)
+        embed = self.encoder(data)
+
+        states, _ = self.dynamics.observe(embed[:6, :5], data["action"][:6, :5], data["is_first"][:6, :5])
+        recon = self.heads["decoder"](self.dynamics.get_feat(states))["image"].mode()[:6]
+        reward_post = self.heads["reward"](self.dynamics.get_feat(states)).mode()[:6]
+        init = {k: v[:, -1] for k, v in states.items()}
+        prior = self.dynamics.imagine_with_action(data["action"][:6, 5:], init)
+        openl = self.heads["decoder"](self.dynamics.get_feat(prior))["image"].mode()
+        reward_prior = self.heads["reward"](self.dynamics.get_feat(prior)).mode()
+        # observed image is given until 5 steps
+        model = torch.cat([recon[:, :5], openl], 1)
+        truth = data["image"][:6]
+        model = model
+        error = (model - truth + 1.0) / 2.0
+
+        return torch.cat([truth, model, error], 2)
 
 
 class ImagBehavior(nn.Module):

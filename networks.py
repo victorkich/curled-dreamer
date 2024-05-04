@@ -337,6 +337,7 @@ def gumbel_softmax_approximation(logits, temperature=1.0):
     y_soft = logits + gumbels
     return torch.nn.functional.softmax(y_soft / temperature, dim=-1)
 
+
 def mean_of_distributions(p, q):
     # Get the base distributions from the Independent distributions
     base_p = p.base_dist

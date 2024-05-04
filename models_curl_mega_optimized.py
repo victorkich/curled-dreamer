@@ -2,7 +2,6 @@ import copy
 import torch
 torch.cuda.empty_cache()
 from torch import nn
-from torchvision.transforms import Compose
 import torch.nn.functional as F
 
 import networks
@@ -18,7 +17,6 @@ def soft_update_params(net, target_net, tau):
 
 class RewardEMA:
     """running mean and std"""
-
     def __init__(self, device, alpha=1e-2):
         self.device = device
         self.alpha = alpha
@@ -58,9 +56,7 @@ class WorldModel(nn.Module):
         image_size = image_shape[:2]  # Extract just the spatial dimensions (64, 64)
 
         # Initialize the random crop transformation with the correct size
-        self.random_crop = Compose([
-            tools.RandomCropResize(image_size),
-        ])
+        self.random_crop = tools.RandomCropResize(image_size).to(config.device)
         # ---------------
 
         self.dynamics = networks.RSSM(
@@ -110,6 +106,7 @@ class WorldModel(nn.Module):
             device=config.device,
             name="Cont",
         )
+
         self._model_opt = tools.Optimizer(
             "model",
             self.parameters(),
@@ -128,10 +125,6 @@ class WorldModel(nn.Module):
             cont=config.cont_head["loss_scale"],
         )
 
-        # Define two separate streams for parallel computation
-        self.stream1 = torch.cuda.Stream()
-        self.stream2 = torch.cuda.Stream()
-
     def compute_logits(self, z_anchor, z_pos):
         # Reshape z_anchor and z_pos to [batch_size * sequence_length, embed_size]
         z_anchor = z_anchor.view(-1, self.embed_size)
@@ -149,7 +142,7 @@ class WorldModel(nn.Module):
 
         return logits
 
-    def preprocess_images(self, images):
+    def preprocess_images_optimized(self, images):
         """
         Apply crop and resize transformations to a batch of sequences of images.
         This version assumes that RandomCropResize can handle batches of images.
@@ -161,28 +154,19 @@ class WorldModel(nn.Module):
         return transformed_images.view(*images.shape[:2], *transformed_images.shape[1:]).permute(0, 1, 3, 4, 2)
 
     def _train(self, data):
-        data = self.preprocess(data)
-        obs_anchor, obs_pos = data.copy(), data.copy()
-        obs_anchor["image"], obs_pos["image"] = self.preprocess_images(data["image"]), self.preprocess_images(data["image"])
-
-        stream1 = torch.cuda.Stream()
-        stream2 = torch.cuda.Stream()
+        obs_anchor = self.preprocess(data)
+        obs_pos = obs_anchor.copy()
+        obs_pos["image"] = self.preprocess_images_optimized(obs_anchor["image"])
+        obs_anchor["image"] = self.preprocess_images_optimized(obs_anchor["image"])
 
         with tools.RequiresGrad(self):
             with torch.cuda.amp.autocast(self._use_amp):
                 with torch.no_grad():
-                    with torch.cuda.stream(stream1):
-                        embed_pos = self.encoder_target(obs_pos)
-                with torch.enable_grad():
-                    with torch.cuda.stream(stream2):
-                        embed_anchor = self.encoder(obs_anchor)
+                    embed_pos = self.encoder_target(obs_pos)
+                embed_anchor = self.encoder(obs_anchor)
 
-                torch.cuda.synchronize()
-
-                logits = self.compute_logits(embed_anchor, embed_pos)
-                logits = logits.view(-1, 2)  # Correctly reshaped for binary classification
-                labels = torch.arange(logits.shape[0], device=logits.device).long()
-                labels = labels % 2  # Ensure labels are only 0 or 1 for binary classification
+                logits = self.compute_logits(embed_anchor, embed_pos).view(-1, 2)
+                labels = torch.arange(logits.shape[0], device=logits.device) % 2
                 contrastive_loss = F.cross_entropy(logits, labels)
                 post, prior = self.dynamics.observe(embed_anchor, obs_anchor["action"], obs_anchor["is_first"])
 
@@ -228,79 +212,9 @@ class WorldModel(nn.Module):
         metrics["kl"] = to_np(torch.mean(kl_value))
 
         with torch.cuda.amp.autocast(self._use_amp):
-            metrics["prior_ent"] = to_np(
-                torch.mean(self.dynamics.get_dist(prior).entropy())
-            )
-            metrics["post_ent"] = to_np(
-                torch.mean(self.dynamics.get_dist(post).entropy())
-            )
-            context = dict(
-                embed=embed_anchor,
-                feat=self.dynamics.get_feat(post),
-                kl=kl_value,
-                postent=self.dynamics.get_dist(post).entropy(),
-            )
-        post = {k: v.detach() for k, v in post.items()}
-        return post, context, metrics
-
-    def _train2(self, data):
-        data = self.preprocess(data)
-        obs_anchor, obs_pos = data.copy(), data.copy()
-        obs_anchor["image"], obs_pos["image"] = self.preprocess_images(data["image"]), self.preprocess_images(data["image"])
-
-        with tools.RequiresGrad(self), torch.cuda.amp.autocast(self._use_amp):
-            # Compute embeddings in parallel on different streams
-            with torch.no_grad():
-                #with torch.cuda.stream(self.stream1):
-                embed_pos = self.encoder_target(obs_pos)
-
-            #with torch.cuda.stream(self.stream2):
-            embed_anchor = self.encoder(obs_anchor)
-
-            # Wait for streams to finish computation
-            #torch.cuda.synchronize()
-
-            logits = self.compute_logits(embed_anchor, embed_pos).view(-1, 2)
-            labels = torch.arange(logits.shape[0], device=logits.device) % 2
-            contrastive_loss = F.cross_entropy(logits, labels)
-
-            post, prior = self.dynamics.observe(embed_anchor, obs_anchor["action"], obs_anchor["is_first"])
-            kl_loss, kl_value, dyn_loss, rep_loss = self.dynamics.kl_loss(
-                post, prior, self._config.kl_free, self._config.dyn_scale, self._config.rep_scale
-            )
-
-            preds = {}
-            for name, head in self.heads.items():
-                grad_head = name in self._config.grad_heads
-                feat = self.dynamics.get_feat(post)
-                feat = feat if grad_head else feat.detach()
-                pred = head(feat)
-                if type(pred) is dict:
-                    preds.update(pred)
-                else:
-                    preds[name] = pred
-            losses = {}
-            for name, pred in preds.items():
-                loss = -pred.log_prob(obs_anchor[name])
-                assert loss.shape == embed_anchor.shape[:2], (name, loss.shape)
-                losses[name] = loss
-
-            scaled_losses = {key: value * self._scales.get(key, 1.0) for key, value in losses.items()}
-            model_loss = sum(scaled_losses.values()) + contrastive_loss + kl_loss
-
-        # Optimizer step outside of autocast for clarity
-        metrics = self._model_opt(torch.mean(model_loss), self.parameters())
-        soft_update_params(self.encoder, self.encoder_target, self.encoder_tau)
-
-        # Update metrics and prepare context
-        metrics.update({f"{name}_loss": to_np(loss) for name, loss in losses.items()})
-        metrics.update({"cl_loss": to_np(contrastive_loss), "kl_free": self._config.kl_free, "dyn_scale": self._config.dyn_scale, "rep_scale": self._config.rep_scale, "dyn_loss": to_np(dyn_loss), "rep_loss": to_np(rep_loss), "kl": to_np(torch.mean(kl_value))})
-
-        with torch.cuda.amp.autocast(self._use_amp):
             metrics["prior_ent"] = to_np(torch.mean(self.dynamics.get_dist(prior).entropy()))
             metrics["post_ent"] = to_np(torch.mean(self.dynamics.get_dist(post).entropy()))
-
-        context = {"embed": embed_anchor, "feat": self.dynamics.get_feat(post), "kl": kl_value, "postent": self.dynamics.get_dist(post).entropy()}
+            context = dict(embed=embed_anchor, feat=self.dynamics.get_feat(post), kl=kl_value, postent=self.dynamics.get_dist(post).entropy())
         post = {k: v.detach() for k, v in post.items()}
         return post, context, metrics
 

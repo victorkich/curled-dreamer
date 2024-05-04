@@ -12,18 +12,20 @@ from ruamel.yaml import YAML
 sys.path.append(str(pathlib.Path(__file__).parent))
 
 import exploration as expl
-import models_optimized2 as models
-import tools
+import models_curl_mega_optimized as models
+import tools2 as tools
 import envs.wrappers as wrappers
 from parallel import Parallel, Damy
 
 import torch
 from torch import nn
 from torch import distributions as torchd
+from multiprocessing import Queue
 import torch.multiprocessing as mp
+from multiprocessing import set_start_method
 
 try:
-    mp.set_start_method('spawn')
+    set_start_method('spawn')
 except:
     pass
 
@@ -220,7 +222,8 @@ def main(config):
     config.evaldir.mkdir(parents=True, exist_ok=True)
     step = count_steps(config.traindir)
     # step in logger is environmental step
-    logger = tools.Logger(logdir, config.action_repeat * step)
+    log_queue = Queue()
+    logger = tools.LoggerProcess(log_queue, logdir, initial_step=config.action_repeat * step)
 
     print("Create envs.")
     if config.offline_traindir:
@@ -251,7 +254,7 @@ def main(config):
     eval_dataset = make_dataset(eval_eps, config)
     agent = Dreamer(train_envs[0].observation_space, train_envs[0].action_space, config, logger, train_dataset).to(config.device)
     agent.requires_grad_(requires_grad=False)
-    # agent.share_memory()
+    agent.share_memory()
 
     if (logdir / "latest.pt").exists():
         checkpoint = torch.load(logdir / "latest.pt")
@@ -259,28 +262,34 @@ def main(config):
         tools.recursively_load_optim_state_dict(agent, checkpoint["optims_state_dict"])
         agent._should_pretrain._once = False
 
-    logger.write()
+    # logger.write()
     data_queue = mp.Queue()
-    learner_w_queue = mp.Queue(maxsize=config.envs)
+    # learner_w_queue = mp.Queue(maxsize=config.envs)
+
+    logger.start()
 
     processes = []
     print("Start training agents.")
     for _ in range(1):
-        p = mp.Process(target=tools.simulate_parallel, args=(learner_w_queue, train_eps, logger, data_queue, config, False))
+        p = mp.Process(target=tools.simulate_parallel, args=(agent, train_eps, logger, data_queue, config, False))
         print("Test")
-        # p.daemon = True
+        p.daemon = True
         p.start()
         processes.append(p)
 
     # eval_policy = functools.partial(agent, training=False)
     print("Start evaluation agent.")
     for env in eval_envs:
-        p = mp.Process(target=tools.simulate_parallel, args=(learner_w_queue, eval_eps, logger, data_queue, config, True))
+        p = mp.Process(target=tools.simulate_parallel, args=(agent, eval_eps, logger, data_queue, config, True))
+        p.daemon = True
         p.start()
         processes.append(p)
 
     print("Start training.")
-    tools.train_parallel(agent, data_queue, logdir, config)
+    p = mp.Process(target=tools.train_parallel, args=(agent, data_queue, config, logdir))
+    p.daemon = True
+    p.start()
+    processes.append(p)
 
     for p in processes:
         p.join()
