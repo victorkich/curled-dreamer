@@ -158,7 +158,7 @@ class WorldModel(nn.Module):
         for b in range(batch_size):
             batch_images = []
             for s in range(seq_length):
-                transformed_image = self.random_shift(images[b, s])
+                transformed_image = self.random_crop(images[b, s])
                 # transformed_image = self.random_crop(images[b, s])
                 batch_images.append(transformed_image.unsqueeze(0))
             # Stack along the sequence dimension and add to the list
